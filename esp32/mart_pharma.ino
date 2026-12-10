@@ -1,392 +1,257 @@
-#define ENABLE_DATABASE
-
-#include <Arduino.h>
-#include <SPI.h>
-#include <MFRC522.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
+#include <SPI.h>
+#include <MFRC522.h>
+#include <HX711.h>
 #include <time.h>
-#include <FirebaseClient.h>
 
-// ===== WIFI CONFIGURATION =====
-#define WIFI_SSID "VOTRE_WIFI"
-#define WIFI_PASSWORD "VOTRE_MOT_DE_PASSE"
+// ====== EDIT THESE ======
+const char* WIFI_SSID     = "Dumbass's Hotspot";
+const char* WIFI_PASSWORD = "password";
 
-// ===== FIREBASE CONFIGURATION =====
-#define DATABASE_URL "https://VOTRE-PROJET-default-rtdb.europe-west1.firebasedatabase.app/"
+const char* DB_URL         = "https://projetiot-afa9d-default-rtdb.europe-west1.firebasedatabase.app";
+const char* DB_NODE        = "BadgesDetectes";  // badges only
+const char* DB_NODE_WEIGHT = "Pesees";          // weights only
+const char* DB_SECRET      = "";
+const char* DEVICE_ID      = "ESP32_RFID_01";
 
-// ===== ORACLE APEX CONFIGURATION =====
-#define ORACLE_APEX_URL "https://oracleapex.com/ords/VOTRE_WORKSPACE/VOTRE_MODULE/esp32/data/"
+const long GMT_OFFSET_SEC = 3600;
+const int  DST_OFFSET_SEC = 0;
 
-// ===== DEVICE CONFIGURATION =====
-#define DEVICE_ID "ESP32_RFID_01"
+const bool KEEP_HISTORY = true;  // badges: true = new record per scan, false = one record per card (overwritten)
 
-// ===== TIME CONFIGURATION (Tunisia = UTC+1) =====
-#define GMT_OFFSET_SEC 3600
-#define DAYLIGHT_OFFSET_SEC 0
+// ---- Weight sensors (2 x HX711) ----
+#define HX1_DT_PIN  32
+#define HX1_SCK_PIN 33
+#define HX2_DT_PIN  25
+#define HX2_SCK_PIN 26
 
-// ===== RFID PINS =====
-#define SS_PIN 5
+// Calibrate each one separately
+float CALIBRATION_FACTOR_1 = 420.0;
+float CALIBRATION_FACTOR_2 = 420.0;
+
+const unsigned long WEIGHT_INTERVAL_MS = 10000;  // send weights every 10 s
+const unsigned long SEND_GAP_MS        = 2000;   // minimum pause between a badge send and a weight send (either order)
+// ========================
+
+#define SS_PIN  5
 #define RST_PIN 22
 
-// ===== SCAN COOLDOWN =====
-#define SAME_CARD_COOLDOWN_MS 3000
-
-// ===== RFID OBJECT =====
 MFRC522 rfid(SS_PIN, RST_PIN);
+HX711 scale1;
+HX711 scale2;
 
-// ===== FIREBASE OBJECTS =====
-NoAuth no_auth;
-FirebaseApp app;
-RealtimeDatabase Database;
-
-WiFiClientSecure ssl_client;
-using AsyncClient = AsyncClientClass;
-AsyncClient aClient(ssl_client);
-
-// ===== ORACLE APEX HTTPS CLIENT =====
-WiFiClientSecure apexSSL;
-
-// ===== STATUS VARIABLES =====
-bool previousWiFiState = false;
-bool firebaseReadyMessageShown = false;
-
-String lastUID = "";
+String lastUid = "";
 unsigned long lastScanMs = 0;
+const unsigned long SAME_CARD_DELAY_MS = 3000;
 
-// ===== FUNCTION DECLARATIONS =====
-void connectWiFi();
-void syncTime();
-void processData(AsyncResult &result);
-String getUID();
-void sendToOracle(String jsonString);
+unsigned long lastWeightMs = 0;
+SemaphoreHandle_t netMutex;  // only one Firebase request at a time
+unsigned long lastSendEndMs = 0;  // when the last Firebase request finished
 
-// =====================================================
-// SETUP
-// =====================================================
-void setup() {
-  Serial.begin(115200);
-  delay(1000);
-
-  Serial.println();
-  Serial.println("====================================");
-  Serial.println(" ESP32 RFID + FIREBASE + ORACLE APEX");
-  Serial.println("====================================");
-
-  // ----- WiFi -----
-  connectWiFi();
-
-  // ----- NTP TIME -----
-  if (WiFi.status() == WL_CONNECTED) {
-    syncTime();
+void connectWiFi() {
+  Serial.print("Connecting to WiFi");
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
   }
-
-  // ----- SSL CONFIGURATION -----
-  ssl_client.setInsecure();
-  apexSSL.setInsecure();
-
-  // ----- FIREBASE AUTHENTICATION -----
-  initializeApp(
-    aClient,
-    app,
-    getAuth(no_auth),
-    processData,
-    "authTask"
-  );
-
-  // ----- FIREBASE DATABASE -----
-  app.getApp<RealtimeDatabase>(Database);
-  Database.url(DATABASE_URL);
-
-  // ----- SPI AND RFID -----
-  SPI.begin(18, 19, 23, SS_PIN);
-  rfid.PCD_Init();
-  delay(100);
-
   Serial.println();
-  Serial.println("[RFID] Reader initialized.");
-  rfid.PCD_DumpVersionToSerial();
-
-  Serial.println();
-  Serial.println("[System] Firebase initialized.");
-  Serial.println("[System] Oracle APEX configured.");
-  Serial.println("[System] Scan an RFID card...");
+  Serial.print("Connected, IP: ");
+  Serial.println(WiFi.localIP());
 }
 
-// =====================================================
-// LOOP
-// =====================================================
+void syncTime() {
+  configTime(GMT_OFFSET_SEC, DST_OFFSET_SEC, "pool.ntp.org", "time.google.com");
+  Serial.print("Syncing time");
+  struct tm t;
+  while (!getLocalTime(&t, 1000)) {
+    Serial.print(".");
+  }
+  Serial.println();
+  Serial.println(&t, "Time: %Y-%m-%d %H:%M:%S");
+}
+
+String getTimestamp() {
+  struct tm t;
+  if (!getLocalTime(&t, 2000)) return "";
+  char buf[20];
+  strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &t);
+  return String(buf);
+}
+
+String uidToString(const MFRC522::Uid& uid, bool withColons) {
+  String s = "";
+  for (byte i = 0; i < uid.size; i++) {
+    if (uid.uidByte[i] < 0x10) s += "0";
+    s += String(uid.uidByte[i], HEX);
+    if (withColons && i < uid.size - 1) s += ":";
+  }
+  s.toUpperCase();
+  return s;
+}
+
+// Weight in grams, or NAN if the HX711 isn't responding
+float readWeight(HX711& sc) {
+  if (!sc.wait_ready_timeout(1000)) return NAN;
+  float w = sc.get_units(5);
+  if (w < 0 && w > -2) w = 0;
+  return w;
+}
+
+bool firebaseSend(const String& path, const String& body, bool usePut) {
+  xSemaphoreTake(netMutex, portMAX_DELAY);
+
+  // Enforce a pause after the previous send (badge or weight)
+  unsigned long since = millis() - lastSendEndMs;
+  if (lastSendEndMs != 0 && since < SEND_GAP_MS) {
+    vTaskDelay((SEND_GAP_MS - since) / portTICK_PERIOD_MS);
+  }
+  if (WiFi.status() != WL_CONNECTED) connectWiFi();
+
+  String url = String(DB_URL) + "/" + path + ".json";
+  if (strlen(DB_SECRET) > 0) url += String("?auth=") + DB_SECRET;
+
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  HTTPClient http;
+  http.begin(client, url);
+  http.addHeader("Content-Type", "application/json");
+
+  int code = usePut ? http.PUT(body) : http.POST(body);
+
+  Serial.print("Firebase response: ");
+  Serial.println(code);
+  if (code != 200) Serial.println(http.getString());
+
+  http.end();
+  lastSendEndMs = millis();
+  xSemaphoreGive(netMutex);
+  return code == 200;
+}
+
+// ---------- BADGES (sent only when a card is scanned) ----------
+// Record: { device_id, timeScanned, type, uid }
+bool sendBadgeToFirebase(const String& uidColon, const String& uidKey,
+                         const String& cardType, const String& timestamp) {
+  String path = String(DB_NODE);
+  if (!KEEP_HISTORY) path += "/" + uidKey;
+
+  String body = "{";
+  body += "\"device_id\":\"" + String(DEVICE_ID) + "\",";
+  body += "\"timeScanned\":\"" + timestamp + "\",";
+  body += "\"type\":\"" + cardType + "\",";
+  body += "\"uid\":\"" + uidColon + "\"";
+  body += "}";
+
+  return firebaseSend(path, body, !KEEP_HISTORY);
+}
+
+// ---------- WEIGHTS (sent periodically, overwrites the previous record) ----------
+// Record: { time, weight1, weight2 }
+bool sendWeightToFirebase(float w1, float w2, const String& timestamp) {
+  String body = "{";
+  body += "\"time\":\"" + timestamp + "\",";
+  body += "\"weight1\":" + (isnan(w1) ? String("null") : String(w1, 1)) + ",";
+  body += "\"weight2\":" + (isnan(w2) ? String("null") : String(w2, 1));
+  body += "}";
+
+  return firebaseSend(String(DB_NODE_WEIGHT), body, true);  // PUT = overwrites previous record
+}
+
+void handleWeight() {
+
+  float w1 = readWeight(scale1);
+  float w2 = readWeight(scale2);
+
+  if (isnan(w1)) Serial.println("HX711 #1 not found / not ready");
+  if (isnan(w2)) Serial.println("HX711 #2 not found / not ready");
+  if (isnan(w1) && isnan(w2)) return;
+
+  Serial.print("Weight 1: "); Serial.print(w1, 1);
+  Serial.print(" g | Weight 2: "); Serial.print(w2, 1);
+  Serial.println(" g");
+
+  String ts = getTimestamp();
+  if (ts.length() == 0) return;
+
+  if (sendWeightToFirebase(w1, w2, ts)) {
+    Serial.println("Weights saved to Firebase");
+  }
+}
+
+// Runs on core 0 so slow HX711 reads / HTTPS calls never block RFID scanning (core 1)
+void weightTask(void* param) {
+  for (;;) {
+    vTaskDelay(WEIGHT_INTERVAL_MS / portTICK_PERIOD_MS);
+    handleWeight();
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  SPI.begin(18, 19, 23, SS_PIN);
+  rfid.PCD_Init();
+  netMutex = xSemaphoreCreateMutex();
+  Serial.print("RFID reader ");
+  rfid.PCD_DumpVersionToSerial();  // should print a version (0x91/0x92); 0x00 or 0xFF = wiring problem
+
+  scale1.begin(HX1_DT_PIN, HX1_SCK_PIN);
+  scale2.begin(HX2_DT_PIN, HX2_SCK_PIN);
+  scale1.set_scale(CALIBRATION_FACTOR_1);
+  scale2.set_scale(CALIBRATION_FACTOR_2);
+  Serial.println("Taring scales (keep both empty)...");
+  delay(1000);
+  scale1.tare(10);
+  scale2.tare(10);
+  Serial.println("Scales ready");
+
+  connectWiFi();
+  syncTime();
+
+  xTaskCreatePinnedToCore(weightTask, "weight", 8192, NULL, 1, NULL, 0);
+  Serial.println("Scan a card...");
+}
+
 void loop() {
-  // Maintain Firebase tasks
-  app.loop();
-
-  // ----- WIFI STATUS -----
-  bool currentWiFiState = (WiFi.status() == WL_CONNECTED);
-
-  if (currentWiFiState != previousWiFiState) {
-    previousWiFiState = currentWiFiState;
-    if (currentWiFiState) {
-      Serial.print("[WiFi] Connected. IP: ");
-      Serial.println(WiFi.localIP());
-    } else {
-      Serial.println("[WiFi] Disconnected!");
-    }
-  }
-
-  // ----- FIREBASE STATUS -----
-  if (app.ready() && !firebaseReadyMessageShown) {
-    firebaseReadyMessageShown = true;
-    Serial.println("[Firebase] Authentication successful.");
-    Serial.println("[Firebase] Ready to send RFID scans.");
-  }
-
-  // ----- CHECK SERVICES -----
-  if (!currentWiFiState || !app.ready()) {
-    delay(10);
-    return;
-  }
-
-  // ----- CHECK RFID CARD -----
-  if (!rfid.PICC_IsNewCardPresent()) {
-    delay(5);
-    return;
-  }
-
-  if (!rfid.PICC_ReadCardSerial()) {
-    delay(5);
-    return;
-  }
-
-  String uidString = getUID();
-
-  // ----- DUPLICATE SCAN PROTECTION -----
-  if (uidString == lastUID &&
-      (millis() - lastScanMs) < SAME_CARD_COOLDOWN_MS) {
-    rfid.PICC_HaltA();
-    rfid.PCD_StopCrypto1();
+  if (!rfid.PICC_IsNewCardPresent() || !rfid.PICC_ReadCardSerial()) {
     delay(50);
     return;
   }
 
-  lastUID = uidString;
+  String uidColon = uidToString(rfid.uid, true);
+  String uidKey   = uidToString(rfid.uid, false);
+
+  if (uidColon == lastUid && millis() - lastScanMs < SAME_CARD_DELAY_MS) {
+    rfid.PICC_HaltA();
+    rfid.PCD_StopCrypto1();
+    return;
+  }
+  lastUid = uidColon;
   lastScanMs = millis();
 
-  Serial.println();
-  Serial.println("========== RFID CARD DETECTED ==========");
-
-  // ----- CARD TYPE -----
   MFRC522::PICC_Type piccType = rfid.PICC_GetType(rfid.uid.sak);
-  String typeString = String(rfid.PICC_GetTypeName(piccType));
+  String cardType = String(rfid.PICC_GetTypeName(piccType));
+  String timestamp = getTimestamp();
 
-  Serial.print("UID: ");
-  Serial.println(uidString);
-  Serial.print("Card type: ");
-  Serial.println(typeString);
+  Serial.println("----------------");
+  Serial.println("UID:  " + uidColon);
+  Serial.println("Type: " + cardType);
+  Serial.println("Time: " + timestamp);
 
-  // ----- FIREBASE PATH -----
-  String databaseUID = uidString;
-  databaseUID.replace(":", "");
-  String path = String("/BadgesDetectes/") + databaseUID;
-
-  // ----- TIMESTAMP -----
-  char timeText[25] = "2026-11-18 18:00:00";
-  struct tm timeinfo;
-
-  if (getLocalTime(&timeinfo, 100)) {
-    strftime(
-      timeText,
-      sizeof(timeText),
-      "%Y-%m-%d %H:%M:%S",
-      &timeinfo
-    );
+  if (timestamp.length() == 0) {
+    Serial.println("No valid time, scan skipped");
+  } else if (sendBadgeToFirebase(uidColon, uidKey, cardType, timestamp)) {
+    Serial.println("Badge saved to Firebase");
+  } else {
+    Serial.println("Failed to save badge");
   }
-
-  // ----- JSON PACKET -----
-  String jsonString = "{";
-  jsonString += "\"device_id\":\"" + String(DEVICE_ID) + "\",";
-  jsonString += "\"uid\":\"" + uidString + "\",";
-  jsonString += "\"type\":\"" + typeString + "\",";
-  jsonString += "\"timeScanned\":\"" + String(timeText) + "\"";
-  jsonString += "}";
-
-  Serial.println();
-  Serial.print("[JSON] ");
-  Serial.println(jsonString);
-
-  // =================================================
-  // 1. SEND TO FIREBASE
-  // =================================================
-  Serial.println();
-  Serial.println("[Firebase] Sending scan...");
-
-  object_t json(jsonString.c_str());
-
-  Database.set<object_t>(
-    aClient,
-    path,
-    json,
-    processData,
-    "rfidWrite"
-  );
-
-  Serial.println("[Firebase] Write queued.");
-
-  // =================================================
-  // 2. SEND TO ORACLE APEX
-  // =================================================
-  sendToOracle(jsonString);
-
-  // ----- FINISH RFID COMMUNICATION -----
-  Serial.println();
-  Serial.println("========== SCAN COMPLETED ==========");
 
   rfid.PICC_HaltA();
   rfid.PCD_StopCrypto1();
-
-  delay(800);
-}
-
-// =====================================================
-// SEND DATA TO ORACLE APEX
-// =====================================================
-void sendToOracle(String jsonString) {
-  Serial.println();
-  Serial.println("[Oracle APEX] Preparing HTTP request...");
-
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("[Oracle APEX] WiFi disconnected.");
-    return;
-  }
-
-  HTTPClient http;
-  http.setTimeout(15000); // Timeout étendu à 15s
-
-  if (http.begin(apexSSL, ORACLE_APEX_URL)) {
-    // Suivi automatique des redirections Oracle Cloud
-    http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
-
-    http.addHeader("Content-Type", "application/json");
-    http.addHeader("Accept", "application/json");
-    http.addHeader("Connection", "close");
-    http.setUserAgent("ESP32-HTTPClient");
-
-    Serial.println("[Oracle APEX] Sending POST request...");
-    int httpResponseCode = http.POST(jsonString);
-
-    if (httpResponseCode > 0) {
-      Serial.print("[Oracle APEX] HTTP Response Code: ");
-      Serial.println(httpResponseCode);
-
-      String response = http.getString();
-      Serial.print("[Oracle APEX] Server Response: ");
-      Serial.println(response);
-
-      if (httpResponseCode >= 200 && httpResponseCode < 300) {
-        Serial.println("[Oracle APEX] SUCCESS: Data inserted into Oracle!");
-      } else {
-        Serial.println("[Oracle APEX] ERROR: Server rejected request.");
-      }
-    } else {
-      Serial.print("[Oracle APEX] HTTP Request Failed: ");
-      Serial.println(http.errorToString(httpResponseCode));
-    }
-
-    http.end();
-  } else {
-    Serial.println("[Oracle APEX] Connection initialization failed.");
-  }
-
-  Serial.println("[Oracle APEX] Request completed.");
-}
-
-// =====================================================
-// WIFI CONNECTION
-// =====================================================
-void connectWiFi() {
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-
-  Serial.print("[WiFi] Connecting");
-
-  unsigned long startTime = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - startTime < 20000) {
-    Serial.print(".");
-    delay(300);
-  }
-
-  Serial.println();
-
-  if (WiFi.status() == WL_CONNECTED) {
-    previousWiFiState = true;
-    Serial.print("[WiFi] Connected. IP: ");
-    Serial.println(WiFi.localIP());
-  } else {
-    previousWiFiState = false;
-    Serial.println("[WiFi] Connection failed.");
-  }
-}
-
-// =====================================================
-// NTP TIME SYNC
-// =====================================================
-void syncTime() {
-  configTime(
-    GMT_OFFSET_SEC,
-    DAYLIGHT_OFFSET_SEC,
-    "pool.ntp.org",
-    "time.nist.gov"
-  );
-
-  Serial.print("[Time] Syncing");
-
-  unsigned long startTime = millis();
-  time_t now = time(nullptr);
-
-  while (now < 1700000000 && millis() - startTime < 15000) {
-    delay(300);
-    Serial.print(".");
-    now = time(nullptr);
-  }
-
-  Serial.println();
-
-  if (now >= 1700000000) {
-    Serial.println("[Time] Synced.");
-  } else {
-    Serial.println("[Time] Sync failed.");
-  }
-}
-
-// =====================================================
-// GET RFID UID
-// =====================================================
-String getUID() {
-  String uid = "";
-  for (byte i = 0; i < rfid.uid.size; i++) {
-    if (rfid.uid.uidByte[i] < 0x10) {
-      uid += "0";
-    }
-    uid += String(rfid.uid.uidByte[i], HEX);
-    if (i < rfid.uid.size - 1) {
-      uid += ":";
-    }
-  }
-  uid.toUpperCase();
-  return uid;
-}
-
-// =====================================================
-// FIREBASE ASYNC RESULT CALLBACK
-// =====================================================
-void processData(AsyncResult &result) {
-  if (!result.isResult()) {
-    return;
-  }
-  if (result.isEvent()) {
-    Serial.printf("[Firebase Event] %s: %s (code %d)\n", result.uid().c_str(), result.eventLog().message().c_str(), result.eventLog().code());
-  }
-  if (result.isError()) {
-    Serial.printf("[Firebase Error] %s: %s (code %d)\n", result.uid().c_str(), result.error().message().c_str(), result.error().code());
-  }
 }
